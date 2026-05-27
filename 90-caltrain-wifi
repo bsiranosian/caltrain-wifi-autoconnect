@@ -1,0 +1,30 @@
+#!/bin/sh
+# /etc/NetworkManager/dispatcher.d/90-caltrain-wifi
+# Auto-accept the Caltrain onboard Wi-Fi captive portal, event-driven.
+# NetworkManager runs this on network changes; we react when a Wi-Fi link
+# comes up or when NM re-detects a captive portal, then hand off to the
+# worker which only ever submits to the real Caltrain portal.
+#
+# Args from NetworkManager:  $1 = interface, $2 = action
+iface="$1"
+action="$2"
+LOG=/var/log/caltrain-wifi.log
+
+# React only to "connection established" and "NM connectivity changed" events.
+case "$action" in
+  up|connectivity-change|dhcp4-change) ;;
+  *) exit 0 ;;
+esac
+
+# Limit interface-bound events to Wi-Fi (wlp2s0, wlan0, …).
+# connectivity-change carries no interface, so let it through.
+case "$action" in
+  connectivity-change) ;;
+  *) case "$iface" in wl*) ;; *) exit 0 ;; esac ;;
+esac
+
+# Detach: NetworkManager kills dispatcher scripts that linger, so run the
+# worker in its own session. The short sleep lets DHCP / the portal settle.
+setsid sh -c "sleep 3; /usr/local/bin/caltrain-wifi --once >> $LOG 2>&1" >/dev/null 2>&1 &
+
+exit 0

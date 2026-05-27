@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# caltrain-wifi — auto-accept the Caltrain onboard Wi-Fi captive portal.
+#
+# How it works: the "Connect" button on the portal just POSTs a form with a
+# fresh CSRF token (_token) + _ceid + the accepted terms checkbox. This worker
+# checks connectivity; whenever the Caltrain portal is intercepting traffic it
+# fetches a fresh token (carrying the session cookie) and POSTs the form for you.
+#
+# Usage:
+#   caltrain-wifi            # run forever, re-authing on every disconnect
+#   caltrain-wifi --once     # single attempt, then exit (used by the NM hook)
+#
+# Tunables (env vars):
+#   CALTRAIN_INTERVAL   seconds between checks while watching (default 15)
+set -uo pipefail
+
+PORTAL="https://caltrain.passengerwifi.com/en/authentication"
+CHECK_URL="http://detectportal.firefox.com/success.txt"   # Firefox captive-portal probe
+CHECK_OK="success"
+UA="Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0"
+INTERVAL="${CALTRAIN_INTERVAL:-15}"
+JAR="$(mktemp -u "${TMPDIR:-/tmp}/caltrain-cookies.XXXXXX")"
+
+log()    { printf '%s caltrain-wifi: %s\n' "$(date '+%H:%M:%S')" "$*"; }
+cleanup(){ rm -f "$JAR"; }
+trap cleanup EXIT
+
+# True when we already have real internet (probe returns the expected body).
+online() {
+  [ "$(curl -s --max-time 5 "$CHECK_URL" 2>/dev/null)" = "$CHECK_OK" ]
+}
+
+# Returns: 0 submitted ok, 2 not the Caltrain portal (offline/other net),
+#          3 portal reachable but no token (page changed), 1 fetch failed.
+authenticate() {
+  local page token ceid
+  page=$(curl -s --max-time 8 -A "$UA" -c "$JAR" "$PORTAL" 2>/dev/null) || return 1
+  case "$page" in
+    *passengerwifi*|*nomad_form_wrapper*) : ;;   # confirmed Caltrain portal
+    *) return 2 ;;
+  esac
+  token=$(printf '%s' "$page" | grep -oP 'name="_token"[^>]*value="\K[^"]+' | head -1)
+  ceid=$(printf '%s'  "$page" | grep -oP 'name="_ceid"[^>]*value="\K[^"]+'  | head -1)
+  [ -n "$token" ] || return 3
+  : "${ceid:=2046}"
+  curl -s --max-time 10 -L -A "$UA" -b "$JAR" -c "$JAR" \
+    --data-urlencode "_token=$token" \
+    --data-urlencode "_ceid=$ceid" \
+    --data-urlencode "terms=1" \
+    "$PORTAL" >/dev/null 2>&1
+}
+
+attempt() {
+  online && return 0
+  authenticate
+  case $? in
+    0) if online; then log "connected"; else log "submitted form, waiting for gateway"; fi ;;
+    3) log "portal is up but the token wasn't found — the page may have changed" ;;
+    2|1) : ;;   # offline or a different network: stay quiet
+  esac
+}
+
+if [ "${1:-}" = "--once" ]; then
+  attempt
+  exit 0
+fi
+
+log "watching for the Caltrain portal every ${INTERVAL}s (Ctrl-C to stop)"
+while true; do
+  attempt
+  sleep "$INTERVAL"
+done
